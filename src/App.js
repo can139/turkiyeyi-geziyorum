@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useMemo } from "react";
 import { createClient } from "@supabase/supabase-js";
 import * as d3 from "d3";
 import html2canvas from "html2canvas";
-import { MapPin, Check, Lock, Unlock, Calendar, Video, X, StampIcon, Camera, Trash2, Map as MapIcon, LayoutGrid, Share2, Sparkles, Search } from "lucide-react";
+import { Check, Lock, Unlock, Calendar, Video, X, Camera, Trash2, Map as MapIcon, LayoutGrid, Share2, Sparkles, Search } from "lucide-react";
 
 const GEOJSON_URL = "https://raw.githubusercontent.com/cihadturhan/tr-geojson/master/geo/tr-cities-utf8.json";
 
@@ -107,7 +107,7 @@ const ATTRACTIONS = {
   "07": ["Antalya Kaleiçi", "Düden Şelalesi", "Aspendos Antik Tiyatrosu"],
   "08": ["Karagöl", "Şavşat", "Yeşil vadiler ve yaylalar"],
   "09": ["Aydın - Efes'e yakın", "Dilek Yarımadası Milli Parkı", "Söke ovası"],
-  "10": ["Kuşcenneti Milli Parkı", "Sarıköy sahili", "Cunda benzeri koylar"],
+  "10": ["Kuşcenneti Milli Parkı", "Cunda Adası (Ayvalık)", "Kazdağları"],
   "11": ["Bilecik - Şeyh Edebali Türbesi", "Osmaneli tarihi evleri", ""],
   "12": ["Bingöl yaylaları", "Sıcak su kaynakları", ""],
   "13": ["Van Gölü kıyısı (Bitlis tarafı)", "Nemrut Krater Gölü", "Ahlat mezarlığı"],
@@ -172,7 +172,7 @@ const ATTRACTIONS = {
   "72": ["Batman - Hasankeyf'e yakın", "", ""],
   "73": ["Şırnak - Cudi Dağı", "Nuh'un Gemisi rivayeti", ""],
   "74": ["Bartın tarihi evleri", "Amasra", ""],
-  "75": ["Ardahan - Cıldır Gölü", "Çıldır buz pateni", ""],
+  "75": ["Ardahan - Çıldır Gölü", "Çıldır Gölü'nde atlı kızak (kış)", ""],
   "76": ["Iğdır ovası", "Ağrı Dağı manzarası", ""],
   "77": ["Yalova termal kaplıcaları", "Yalova çınarı", ""],
   "78": ["Karabük - Safranbolu evleri", "Yenice ormanları", ""],
@@ -182,6 +182,28 @@ const ATTRACTIONS = {
 };
 
 const ADMIN_PASSWORD = "Nisan2304";
+
+// Fotoğrafı en fazla 1600 px'e küçültüp JPEG olarak sıkıştırır (veritabanı kaydı küçük kalsın diye)
+function compressImage(file, maxSize = 1600, quality = 0.8) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = reject;
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = reject;
+      img.onload = () => {
+        const scale = Math.min(1, maxSize / Math.max(img.width, img.height));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
 
 // Türkçe karakterleri normalize edip isimleri kıyaslanabilir hale getirir
 function normalizeTrName(str) {
@@ -357,6 +379,8 @@ export default function TurkiyeGeziyorum() {
   const [saving, setSaving] = useState(false);
   const [coverPhoto, setCoverPhoto] = useState(null);
   const [coverUploading, setCoverUploading] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [coverError, setCoverError] = useState("");
   const fileInputRef = useRef(null);
   const coverInputRef = useRef(null);
   const mapSvgRef = useRef(null);
@@ -382,40 +406,41 @@ export default function TurkiyeGeziyorum() {
     })();
   }, []);
 
-  function handleCoverPick(e) {
+  async function handleCoverPick(e) {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
     setCoverUploading(true);
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const photoData = reader.result;
-      try {
-        const { data: existing } = await supabase.from("provinces").select("id").eq("code", "cover").maybeSingle();
-        let error;
-        if (existing) {
-          ({ error } = await supabase.from("provinces").update({ data: { photo: photoData } }).eq("code", "cover"));
-        } else {
-          ({ error } = await supabase.from("provinces").insert({ code: "cover", data: { photo: photoData } }));
-        }
-        if (error) throw error;
-        setCoverPhoto(photoData);
-      } catch (err) {
-        console.error("Kapak fotoğrafı kaydedilemedi:", err);
+    setCoverError("");
+    try {
+      const photoData = await compressImage(file, 2000, 0.82);
+      const { data: existing, error: readError } = await supabase.from("provinces").select("id").eq("code", "cover").maybeSingle();
+      if (readError) throw readError;
+      let error;
+      if (existing) {
+        ({ error } = await supabase.from("provinces").update({ data: { photo: photoData } }).eq("code", "cover"));
+      } else {
+        ({ error } = await supabase.from("provinces").insert({ code: "cover", data: { photo: photoData } }));
       }
-      setCoverUploading(false);
-    };
-    reader.readAsDataURL(file);
-    e.target.value = "";
+      if (error) throw error;
+      setCoverPhoto(photoData);
+    } catch (err) {
+      console.error("Kapak fotoğrafı kaydedilemedi:", err);
+      setCoverError("Kapak fotoğrafı kaydedilemedi. Bağlantını kontrol edip tekrar dene.");
+    }
+    setCoverUploading(false);
   }
 
   async function removeCover() {
     setCoverUploading(true);
+    setCoverError("");
     try {
       const { error } = await supabase.from("provinces").update({ data: { photo: null } }).eq("code", "cover");
       if (error) throw error;
       setCoverPhoto(null);
     } catch (err) {
       console.error("Kapak fotoğrafı silinemedi:", err);
+      setCoverError("Kapak fotoğrafı silinemedi. Tekrar dene.");
     }
     setCoverUploading(false);
   }
@@ -426,6 +451,17 @@ export default function TurkiyeGeziyorum() {
   const visitedProvinces = useMemo(() => {
     return PROVINCES.filter((p) => data[p.code]?.visited);
   }, [data]);
+
+  // Hikaye kartı için: tarihi olanlar tarihe göre, en yeni en sonda
+  const recentVisited = useMemo(() => {
+    const time = (p) => {
+      const t = Date.parse(data[p.code]?.date || "");
+      return Number.isNaN(t) ? -Infinity : t;
+    };
+    return [...visitedProvinces].sort((a, b) => time(a) - time(b)).slice(-4);
+  }, [visitedProvinces, data]);
+
+  const siteHost = typeof window !== "undefined" ? window.location.host : "";
 
   async function handleShare() {
     const shareText = `Türkiye'yi Geziyorum · ${visitedCount}/81 il tamamladım! 🇹🇷`;
@@ -556,16 +592,18 @@ export default function TurkiyeGeziyorum() {
     return { text: "", emoji: "🌤️" };
   }
 
-  function handlePhotoUpload(e) {
+  async function handlePhotoUpload(e) {
     const files = Array.from(e.target.files || []);
-    files.forEach((file) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        setDraft((d) => ({ ...d, photos: [...(d.photos || []), reader.result] }));
-      };
-      reader.readAsDataURL(file);
-    });
     e.target.value = "";
+    for (const file of files) {
+      try {
+        const photo = await compressImage(file);
+        setDraft((d) => ({ ...d, photos: [...(d.photos || []), photo] }));
+      } catch (err) {
+        console.error("Fotoğraf okunamadı:", err);
+        setSaveError(`"${file.name}" okunamadı, başka bir fotoğraf dene.`);
+      }
+    }
   }
 
   function removePhoto(index) {
@@ -575,16 +613,19 @@ export default function TurkiyeGeziyorum() {
   function closeModal() {
     setSelected(null);
     setLoginError(false);
+    setSaveError("");
   }
 
   async function saveDraft() {
     setSaving(true);
+    setSaveError("");
     try {
-      const { data: existing } = await supabase
+      const { data: existing, error: readError } = await supabase
         .from("provinces")
         .select("id")
         .eq("code", selected.code)
         .maybeSingle();
+      if (readError) throw readError;
 
       let error;
       if (existing) {
@@ -594,11 +635,14 @@ export default function TurkiyeGeziyorum() {
       }
       if (error) throw error;
       setData((prev) => ({ ...prev, [selected.code]: draft }));
+      setSaving(false);
+      closeModal();
     } catch (e) {
+      // Kayıt başarısızsa pencere açık kalsın, girilenler kaybolmasın
       console.error("Kayıt hatası:", e);
+      setSaveError("Kaydedilemedi. Bağlantını kontrol edip tekrar dene; girdiklerin silinmedi.");
+      setSaving(false);
     }
-    setSaving(false);
-    closeModal();
   }
 
   function tryLogin() {
@@ -671,12 +715,12 @@ export default function TurkiyeGeziyorum() {
         <div style={{ background: "#161C36", borderRadius: "18px", padding: "16px 20px", border: "1px solid #2A3358" }}>
           <p style={{ margin: "0 0 6px 0", fontSize: "11px", color: "#8B93B0", textTransform: "uppercase", letterSpacing: "1px" }}>Son Ziyaret Edilen İller</p>
           <p style={{ margin: 0, fontSize: "15px", fontWeight: 600, color: "#EDE6D6" }}>
-            {visitedProvinces.length > 0 ? visitedProvinces.slice(-4).map((p) => p.name).join(" • ") : "Henüz şehir eklenmedi"}
+            {recentVisited.length > 0 ? recentVisited.map((p) => p.name).join(" • ") : "Henüz şehir eklenmedi"}
           </p>
         </div>
 
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderTop: "1px solid #2A3358", paddingTop: "18px" }}>
-          <span style={{ fontSize: "12px", color: "#6B7299" }}>turkiyeyi-geziyorum-mu.vercel.app</span>
+          <span style={{ fontSize: "12px", color: "#6B7299" }}>{siteHost}</span>
           <span style={{ fontSize: "12px", color: "#D9A544", fontWeight: 600 }}>📍 81 İl Yolculuğu</span>
         </div>
       </div>
@@ -720,6 +764,9 @@ export default function TurkiyeGeziyorum() {
               </button>
             )}
           </div>
+        )}
+        {coverError && (
+          <p className="absolute bottom-3 left-3 right-3 text-xs text-red-300 bg-black/60 rounded-lg px-3 py-2">{coverError}</p>
         )}
       </div>
 
@@ -1107,6 +1154,8 @@ export default function TurkiyeGeziyorum() {
                     className="w-full bg-[#10152A] border border-[#2A3358] rounded-lg px-3 py-2 text-sm outline-none focus:border-[#D9A544]"
                   />
                 </div>
+
+                {saveError && <p className="text-xs text-red-400">{saveError}</p>}
 
                 <button
                   onClick={saveDraft}
