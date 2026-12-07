@@ -1,0 +1,28 @@
+# Supabase projesini uyanık tutar: 3 günde bir küçük bir sorgu gönderir.
+
+name: Supabase Keep Alive
+
+on:
+  schedule:
+    - cron: "0 6 */3 * *"   # 3 günde bir, Türkiye saatiyle 09:00
+  workflow_dispatch:         # Elle denemek için "Run workflow" düğmesi
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+      TABLE: provinces
+    steps:
+      - name: Supabase'e istek gönder
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            "$SUPABASE_URL/rest/v1/$TABLE?select=*&limit=1" \
+            -H "apikey: $SUPABASE_ANON_KEY" \
+            -H "Authorization: Bearer $SUPABASE_ANON_KEY")
+          echo "Yanıt kodu: $STATUS"
+          if [ "$STATUS" -ge 400 ]; then
+            echo "Hata: URL, anahtar veya tablo adını kontrol et."
+            exit 1
+          fi
