@@ -181,8 +181,6 @@ const ATTRACTIONS = {
   "81": ["Düzce - Efteni Gölü", "Yığılca yaylaları", ""],
 };
 
-const ADMIN_PASSWORD = "Nisan2304";
-
 // Fotoğrafı en fazla 1600 px'e küçültüp JPEG olarak sıkıştırır (veritabanı kaydı küçük kalsın diye)
 function compressImage(file, maxSize = 1600, quality = 0.8) {
   return new Promise((resolve, reject) => {
@@ -373,8 +371,17 @@ export default function TurkiyeGeziyorum() {
   const [weatherLoading, setWeatherLoading] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [showLogin, setShowLogin] = useState(false);
+  const [emailInput, setEmailInput] = useState("");
   const [pwInput, setPwInput] = useState("");
   const [loginError, setLoginError] = useState(false);
+  const [loggingIn, setLoggingIn] = useState(false);
+
+  // Giriş Supabase hesabıyla yapılır; oturum sayfa yenilense de hatırlanır
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data: { session } }) => setIsAdmin(!!session));
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => setIsAdmin(!!session));
+    return () => sub.subscription.unsubscribe();
+  }, []);
   const [draft, setDraft] = useState({ visited: false, planned: false, date: "", note: "", video: "", photos: [] });
   const [saving, setSaving] = useState(false);
   const [coverPhoto, setCoverPhoto] = useState(null);
@@ -418,7 +425,9 @@ export default function TurkiyeGeziyorum() {
       if (readError) throw readError;
       let error;
       if (existing) {
-        ({ error } = await supabase.from("provinces").update({ data: { photo: photoData } }).eq("code", "cover"));
+        let updated;
+        ({ data: updated, error } = await supabase.from("provinces").update({ data: { photo: photoData } }).eq("code", "cover").select("id"));
+        if (!error && !updated?.length) error = new Error("Güncelleme yetkisi yok (oturum kapanmış olabilir)");
       } else {
         ({ error } = await supabase.from("provinces").insert({ code: "cover", data: { photo: photoData } }));
       }
@@ -435,8 +444,9 @@ export default function TurkiyeGeziyorum() {
     setCoverUploading(true);
     setCoverError("");
     try {
-      const { error } = await supabase.from("provinces").update({ data: { photo: null } }).eq("code", "cover");
+      const { data: updated, error } = await supabase.from("provinces").update({ data: { photo: null } }).eq("code", "cover").select("id");
       if (error) throw error;
+      if (!updated?.length) throw new Error("Güncelleme yetkisi yok (oturum kapanmış olabilir)");
       setCoverPhoto(null);
     } catch (err) {
       console.error("Kapak fotoğrafı silinemedi:", err);
@@ -629,7 +639,9 @@ export default function TurkiyeGeziyorum() {
 
       let error;
       if (existing) {
-        ({ error } = await supabase.from("provinces").update({ data: draft }).eq("code", selected.code));
+        let updated;
+        ({ data: updated, error } = await supabase.from("provinces").update({ data: draft }).eq("code", selected.code).select("id"));
+        if (!error && !updated?.length) error = new Error("Güncelleme yetkisi yok (oturum kapanmış olabilir)");
       } else {
         ({ error } = await supabase.from("provinces").insert({ code: selected.code, data: draft }));
       }
@@ -645,15 +657,23 @@ export default function TurkiyeGeziyorum() {
     }
   }
 
-  function tryLogin() {
-    if (pwInput === ADMIN_PASSWORD) {
-      setIsAdmin(true);
-      setShowLogin(false);
-      setPwInput("");
-      setLoginError(false);
-    } else {
+  async function tryLogin() {
+    if (loggingIn) return;
+    setLoggingIn(true);
+    setLoginError(false);
+    const { error } = await supabase.auth.signInWithPassword({ email: emailInput.trim(), password: pwInput });
+    setLoggingIn(false);
+    if (error) {
       setLoginError(true);
+      return;
     }
+    setShowLogin(false);
+    setPwInput("");
+  }
+
+  async function logout() {
+    await supabase.auth.signOut();
+    setIsAdmin(false);
   }
 
   return (
@@ -799,7 +819,8 @@ export default function TurkiyeGeziyorum() {
               {shareCopied ? "Kopyalandı!" : "Paylaş"}
             </button>
             <button
-              onClick={() => (isAdmin ? setIsAdmin(false) : setShowLogin(true))}
+              onClick={() => (isAdmin ? logout() : setShowLogin(true))}
+              title={isAdmin ? "Çıkış yapmak için dokun" : "Yönetici girişi"}
               className="flex items-center gap-1.5 text-xs px-3 py-2 rounded-full border border-[#2A3358] bg-[#1C2440] hover:bg-[#232C4D] transition-colors whitespace-nowrap"
             >
               {isAdmin ? <Unlock size={14} className="text-[#D9A544]" /> : <Lock size={14} />}
@@ -946,7 +967,20 @@ export default function TurkiyeGeziyorum() {
           >
             <h3 className="text-sm font-medium mb-3">Yönetici girişi</h3>
             <input
+              type="email"
+              value={emailInput}
+              onChange={(e) => {
+                setEmailInput(e.target.value);
+                setLoginError(false);
+              }}
+              placeholder="E-posta"
+              autoComplete="username"
+              className="w-full bg-[#10152A] border border-[#2A3358] rounded-lg px-3 py-2 text-sm outline-none focus:border-[#D9A544] mb-2"
+              autoFocus
+            />
+            <input
               type="password"
+              autoComplete="current-password"
               value={pwInput}
               onChange={(e) => {
                 setPwInput(e.target.value);
@@ -955,9 +989,8 @@ export default function TurkiyeGeziyorum() {
               onKeyDown={(e) => e.key === "Enter" && tryLogin()}
               placeholder="Şifre"
               className="w-full bg-[#10152A] border border-[#2A3358] rounded-lg px-3 py-2 text-sm outline-none focus:border-[#D9A544]"
-              autoFocus
             />
-            {loginError && <p className="text-xs text-red-400 mt-2">Şifre yanlış.</p>}
+            {loginError && <p className="text-xs text-red-400 mt-2">E-posta veya şifre yanlış.</p>}
             <div className="flex gap-2 mt-4">
               <button
                 onClick={() => setShowLogin(false)}
@@ -967,9 +1000,10 @@ export default function TurkiyeGeziyorum() {
               </button>
               <button
                 onClick={tryLogin}
-                className="flex-1 text-xs py-2 rounded-lg bg-[#D9A544] text-[#10152A] font-medium"
+                disabled={loggingIn}
+                className="flex-1 text-xs py-2 rounded-lg bg-[#D9A544] text-[#10152A] font-medium disabled:opacity-60"
               >
-                Giriş yap
+                {loggingIn ? "Giriliyor..." : "Giriş yap"}
               </button>
             </div>
           </div>
