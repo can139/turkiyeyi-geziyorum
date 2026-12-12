@@ -1,4 +1,4 @@
-const CACHE_NAME = "turkiyeyi-geziyorum-v2";
+const CACHE_NAME = "turkiyeyi-geziyorum-v3";
 
 self.addEventListener("install", (event) => {
   self.skipWaiting();
