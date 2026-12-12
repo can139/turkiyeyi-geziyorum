@@ -2,9 +2,30 @@ import { useState, useEffect, useRef, useMemo } from "react";
 import { createClient } from "@supabase/supabase-js";
 import * as d3 from "d3";
 import html2canvas from "html2canvas";
-import { Check, Lock, Unlock, Calendar, Video, X, Camera, Trash2, Map as MapIcon, LayoutGrid, Share2, Sparkles, Search } from "lucide-react";
+import {
+  Check, Lock, Unlock, Calendar, Video, X, Camera, Trash2, Map as MapIcon, LayoutGrid, Share2, Sparkles, Search,
+  ChevronLeft, ChevronRight, Plus, Minus, RotateCcw, UploadCloud,
+} from "lucide-react";
 
-const GEOJSON_URL = "https://raw.githubusercontent.com/cihadturhan/tr-geojson/master/geo/tr-cities-utf8.json";
+// Harita dosyası artık projenin içinde (public/tr-cities.json); dışarıdaki bir hesaba bağlı değil
+const GEOJSON_URL = `${process.env.PUBLIC_URL || ""}/tr-cities.json`;
+
+// Harita bir kez indirilir, bütün harita bileşenleri aynı veriyi kullanır
+let geoPromise = null;
+function loadGeo() {
+  if (!geoPromise) {
+    geoPromise = fetch(GEOJSON_URL)
+      .then((r) => {
+        if (!r.ok) throw new Error("Harita verisi alınamadı");
+        return r.json();
+      })
+      .catch((e) => {
+        geoPromise = null; // bir sonraki denemede yeniden indirilsin
+        throw e;
+      });
+  }
+  return geoPromise;
+}
 
 const SUPABASE_URL = "https://bbfsvvnxqzwzyzyuqbbv.supabase.co";
 const SUPABASE_KEY = "sb_publishable_VTT3d27QgklQzwk04LMnZA_JbSwitYR";
@@ -181,27 +202,93 @@ const ATTRACTIONS = {
   "81": ["Düzce - Efteni Gölü", "Yığılca yaylaları", ""],
 };
 
-// Fotoğrafı en fazla 1600 px'e küçültüp JPEG olarak sıkıştırır (veritabanı kaydı küçük kalsın diye)
-function compressImage(file, maxSize = 1600, quality = 0.8) {
+// ---------- Fotoğraf deposu (Supabase Storage) ----------
+// Fotoğraflar artık veritabanında değil, "photos" deposunda duruyor; veritabanında sadece linkleri var.
+const PHOTO_BUCKET = "photos";
+
+// Fotoğrafı en fazla maxSize px'e küçültüp JPEG dosyası (Blob) olarak sıkıştırır
+function compressImageToBlob(file, maxSize = 1600, quality = 0.8) {
   return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = reject;
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = reject;
-      img.onload = () => {
-        const scale = Math.min(1, maxSize / Math.max(img.width, img.height));
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.round(img.width * scale);
-        canvas.height = Math.round(img.height * scale);
-        canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL("image/jpeg", quality));
-      };
-      img.src = reader.result;
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error("Fotoğraf okunamadı"));
     };
-    reader.readAsDataURL(file);
+    img.onload = () => {
+      const scale = Math.min(1, maxSize / Math.max(img.width, img.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(objectUrl);
+      canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("Sıkıştırılamadı"))), "image/jpeg", quality);
+    };
+    img.src = objectUrl;
   });
 }
+
+// Fotoğrafı depoya yükler, herkese açık linkini döndürür
+async function uploadPhoto(blob, folder) {
+  const path = `${folder}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpg`;
+  const { error } = await supabase.storage
+    .from(PHOTO_BUCKET)
+    .upload(path, blob, { contentType: "image/jpeg", cacheControl: "31536000" });
+  if (error) throw error;
+  return supabase.storage.from(PHOTO_BUCKET).getPublicUrl(path).data.publicUrl;
+}
+
+function storagePathFromUrl(url) {
+  if (typeof url !== "string") return null;
+  const marker = `/storage/v1/object/public/${PHOTO_BUCKET}/`;
+  const i = url.indexOf(marker);
+  return i >= 0 ? decodeURIComponent(url.slice(i + marker.length).split("?")[0]) : null;
+}
+
+// Artık kullanılmayan fotoğrafları depodan siler (başarısız olursa sessizce geçer)
+async function deleteStoredPhotos(urls) {
+  const paths = (urls || []).map(storagePathFromUrl).filter(Boolean);
+  if (!paths.length) return;
+  try {
+    const { error } = await supabase.storage.from(PHOTO_BUCKET).remove(paths);
+    if (error) console.warn("Eski fotoğraflar silinemedi:", error);
+  } catch (e) {
+    console.warn("Eski fotoğraflar silinemedi:", e);
+  }
+}
+
+// Eski sürümde fotoğraflar veritabanına "data:image/..." yazısı olarak kaydediliyordu
+const isLegacyPhoto = (s) => typeof s === "string" && s.startsWith("data:");
+
+async function dataUrlToBlob(dataUrl) {
+  const res = await fetch(dataUrl);
+  return res.blob();
+}
+
+// Bir ilin (ya da kapak) kaydını veritabanına yazar: varsa günceller, yoksa ekler
+async function saveRow(code, value) {
+  const { data: existing, error: readError } = await supabase.from("provinces").select("id").eq("code", code).maybeSingle();
+  if (readError) throw readError;
+  if (existing) {
+    const { data: updated, error } = await supabase.from("provinces").update({ data: value }).eq("code", code).select("id");
+    if (error) throw error;
+    if (!updated?.length) throw new Error("Güncelleme yetkisi yok (oturum kapanmış olabilir)");
+  } else {
+    const { error } = await supabase.from("provinces").insert({ code, data: value });
+    if (error) throw error;
+  }
+}
+
+// "2026-05-03" → "3 Mayıs 2026"
+function formatTrDate(iso) {
+  if (!iso) return "";
+  const [y, m, d] = String(iso).split("-").map(Number);
+  if (!y || !m || !d) return iso;
+  return new Date(y, m - 1, d).toLocaleDateString("tr-TR", { day: "numeric", month: "long", year: "numeric" });
+}
+
+// Sadece http/https linklerine izin ver
+const safeUrl = (u) => (typeof u === "string" && /^https?:\/\//i.test(u.trim()) ? u.trim() : null);
 
 // Türkçe karakterleri normalize edip isimleri kıyaslanabilir hale getirir
 function normalizeTrName(str) {
@@ -238,28 +325,78 @@ function matchProvinceByName(rawName) {
   return null;
 }
 
-function TurkeyMap({ data, onSelectProvince, mapRef }) {
+const MAP_W = 780;
+const MAP_H = 400;
+
+function TurkeyMap({ data, onSelectProvince, mapRef, interactive = false }) {
   const [geo, setGeo] = useState(null);
   const [geoError, setGeoError] = useState(false);
+  const [zoomed, setZoomed] = useState(false);
+  const svgRef = useRef(null);
+  const gRef = useRef(null);
+  const zoomRef = useRef(null);
 
   useEffect(() => {
-    fetch(GEOJSON_URL)
-      .then((r) => {
-        if (!r.ok) throw new Error("Harita verisi alınamadı");
-        return r.json();
-      })
-      .then(setGeo)
-      .catch(() => setGeoError(true));
+    let alive = true;
+    loadGeo()
+      .then((g) => alive && setGeo(g))
+      .catch(() => alive && setGeoError(true));
+    return () => {
+      alive = false;
+    };
   }, []);
 
-  const width = 780;
-  const height = 400;
-
-  const pathGen = useMemo(() => {
-    if (!geo) return null;
-    const projection = d3.geoMercator().fitSize([width, height], geo);
-    return d3.geoPath(projection);
+  // Her il şekli için yol, merkez noktası ve eşleşen il bir kez hesaplanır
+  const features = useMemo(() => {
+    if (!geo) return [];
+    const projection = d3.geoMercator().fitSize([MAP_W, MAP_H], geo);
+    const pathGen = d3.geoPath(projection);
+    return geo.features.map((f, i) => {
+      const rawName = f.properties?.name || f.properties?.NAME || f.properties?.il || "";
+      return { key: i, rawName, province: matchProvinceByName(rawName), d: pathGen(f), centroid: pathGen.centroid(f) };
+    });
   }, [geo]);
+
+  // Yakınlaştırma: fare tekerleği (Ctrl ile ya da yakınken), sürükleme, mobilde iki parmak
+  useEffect(() => {
+    if (!interactive || !features.length || !svgRef.current) return;
+    const svgEl = svgRef.current;
+    const svg = d3.select(svgEl);
+    const zoom = d3
+      .zoom()
+      .scaleExtent([1, 8])
+      .translateExtent([[0, 0], [MAP_W, MAP_H]])
+      .filter((event) => {
+        const k = d3.zoomTransform(svgEl).k;
+        if (event.type === "wheel") return event.ctrlKey || event.metaKey || k > 1.01;
+        if (event.type.startsWith("touch")) return (event.touches?.length || 0) >= 2 || k > 1.01;
+        return !event.button;
+      })
+      .on("zoom", (event) => {
+        if (gRef.current) gRef.current.setAttribute("transform", event.transform.toString());
+        setZoomed(event.transform.k > 1.01);
+      });
+    svg.call(zoom).on("dblclick.zoom", null);
+    zoomRef.current = zoom;
+    return () => {
+      svg.on(".zoom", null);
+    };
+  }, [interactive, features.length]);
+
+  function zoomBy(factor) {
+    if (!svgRef.current || !zoomRef.current) return;
+    d3.select(svgRef.current).transition().duration(250).call(zoomRef.current.scaleBy, factor);
+  }
+
+  function resetZoom() {
+    if (!svgRef.current || !zoomRef.current) return;
+    d3.select(svgRef.current).transition().duration(300).call(zoomRef.current.transform, d3.zoomIdentity);
+  }
+
+  function setSvgNode(node) {
+    svgRef.current = node;
+    if (mapRef) mapRef.current = node;
+  }
 
   if (geoError) {
     return (
@@ -269,92 +406,120 @@ function TurkeyMap({ data, onSelectProvince, mapRef }) {
     );
   }
 
-  if (!geo || !pathGen) {
+  if (!features.length) {
     return <p className="text-[#8B93B0] text-sm py-10 text-center">Harita yükleniyor...</p>;
   }
 
-  // Ziyaret tarihine göre sıralı rota noktalarını hesapla
-  const routePoints = (() => {
-    const visitedWithDate = PROVINCES.filter((p) => data[p.code]?.visited && data[p.code]?.date).sort(
-      (a, b) => new Date(data[a.code].date) - new Date(data[b.code].date)
-    );
-    if (visitedWithDate.length < 2) return [];
-    const pointsByCode = {};
-    geo.features.forEach((f) => {
-      const rawName = f.properties?.name || f.properties?.NAME || f.properties?.il || "";
-      const province = matchProvinceByName(rawName);
-      if (province) pointsByCode[province.code] = pathGen.centroid(f);
-    });
-    return visitedWithDate.map((p) => pointsByCode[p.code]).filter(Boolean);
-  })();
+  // Ziyaret tarihine göre sıralı rota noktaları
+  const pointsByCode = {};
+  features.forEach((f) => {
+    if (f.province) pointsByCode[f.province.code] = f.centroid;
+  });
+  const visitedWithDate = PROVINCES.filter((p) => data[p.code]?.visited && data[p.code]?.date).sort(
+    (a, b) => new Date(data[a.code].date) - new Date(data[b.code].date)
+  );
+  const routePoints = visitedWithDate.length < 2 ? [] : visitedWithDate.map((p) => pointsByCode[p.code]).filter(Boolean);
 
-  return (
-    <svg ref={mapRef} viewBox={`0 0 ${width} ${height}`} className="w-full h-auto select-none">
-      {geo.features.map((f, i) => {
-        const rawName = f.properties?.name || f.properties?.NAME || f.properties?.il || "";
-        const province = matchProvinceByName(rawName);
-        const code = province?.code;
-        const visited = code ? data[code]?.visited : false;
-        const planned = code ? !visited && data[code]?.planned : false;
-        return (
-          <path
-            key={code || `feature-${i}`}
-            d={pathGen(f)}
-            fill={visited ? "#D9A544" : planned ? "#3A5A94" : "#232C4D"}
-            stroke="#10152A"
-            strokeWidth={0.6}
-            className={province ? "cursor-pointer transition-colors hover:opacity-80" : ""}
-            onClick={() => province && onSelectProvince(province)}
-          >
-            <title>{province ? `${province.code} · ${province.name}` : rawName}</title>
-          </path>
-        );
-      })}
+  const svg = (
+    <svg
+      ref={setSvgNode}
+      viewBox={`0 0 ${MAP_W} ${MAP_H}`}
+      className="w-full h-auto select-none"
+      style={interactive ? { touchAction: zoomed ? "none" : "pan-y" } : undefined}
+    >
+      <g ref={gRef}>
+        {features.map(({ key, rawName, province, d }) => {
+          const code = province?.code;
+          const visited = code ? data[code]?.visited : false;
+          const planned = code ? !visited && data[code]?.planned : false;
+          return (
+            <path
+              key={code || `feature-${key}`}
+              d={d}
+              fill={visited ? "#D9A544" : planned ? "#3A5A94" : "#232C4D"}
+              stroke="#10152A"
+              strokeWidth={0.6}
+              vectorEffect="non-scaling-stroke"
+              className={province ? "cursor-pointer transition-colors hover:opacity-80" : ""}
+              onClick={() => province && onSelectProvince(province)}
+            >
+              <title>{province ? `${province.code} · ${province.name}` : rawName}</title>
+            </path>
+          );
+        })}
 
-      {/* Ziyaret sırasına göre rota çizgisi */}
-      {routePoints.length > 1 && (
-        <>
-          <polyline
-            points={routePoints.map(([x, y]) => `${x},${y}`).join(" ")}
-            fill="none"
-            stroke="#E8C275"
-            strokeWidth={1.1}
-            strokeDasharray="2.5 2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            opacity={0.85}
-          />
-          {routePoints.map(([x, y], i) => (
-            <circle key={`stop-${i}`} cx={x} cy={y} r={1.6} fill="#E8C275" stroke="#10152A" strokeWidth={0.4} />
-          ))}
-        </>
-      )}
+        {/* Ziyaret sırasına göre rota çizgisi */}
+        {routePoints.length > 1 && (
+          <>
+            <polyline
+              points={routePoints.map(([x, y]) => `${x},${y}`).join(" ")}
+              fill="none"
+              stroke="#E8C275"
+              strokeWidth={1.1}
+              strokeDasharray="2.5 2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              opacity={0.85}
+              className="pointer-events-none"
+            />
+            {routePoints.map(([x, y], i) => (
+              <circle key={`stop-${i}`} cx={x} cy={y} r={1.6} fill="#E8C275" stroke="#10152A" strokeWidth={0.4} className="pointer-events-none" />
+            ))}
+          </>
+        )}
 
-      {geo.features.map((f, i) => {
-        const rawName = f.properties?.name || f.properties?.NAME || f.properties?.il || "";
-        const province = matchProvinceByName(rawName);
-        if (!province) return null;
-        const visited = data[province.code]?.visited;
-        const [cx, cy] = pathGen.centroid(f);
-        return (
-          <text
-            key={`label-${province.code}-${i}`}
-            x={cx}
-            y={cy}
-            textAnchor="middle"
-            dominantBaseline="middle"
-            className="pointer-events-none select-none"
-            style={{
-              fontSize: 4.4,
-              fill: visited ? "#10152A" : "#8B93B0",
-              fontFamily: "'Segoe UI', ui-sans-serif, system-ui",
-            }}
-          >
-            {province.name}
-          </text>
-        );
-      })}
+        {features.map(({ key, province, centroid }) => {
+          if (!province) return null;
+          const visited = data[province.code]?.visited;
+          const [cx, cy] = centroid;
+          return (
+            <text
+              key={`label-${province.code}-${key}`}
+              x={cx}
+              y={cy}
+              textAnchor="middle"
+              dominantBaseline="middle"
+              className="pointer-events-none select-none"
+              style={{
+                fontSize: 4.4,
+                fill: visited ? "#10152A" : "#8B93B0",
+                fontFamily: "'Segoe UI', ui-sans-serif, system-ui",
+              }}
+            >
+              {province.name}
+            </text>
+          );
+        })}
+      </g>
     </svg>
+  );
+
+  if (!interactive) return svg;
+
+  const zoomBtn =
+    "w-8 h-8 flex items-center justify-center rounded-full bg-[#1C2440]/90 border border-[#2A3358] text-[#C9CEE3] hover:bg-[#232C4D] transition-colors";
+  return (
+    <div>
+      <div className="relative rounded-xl overflow-hidden">
+        {svg}
+        <div className="absolute top-2 right-2 flex flex-col gap-1.5">
+          <button onClick={() => zoomBy(1.6)} className={zoomBtn} aria-label="Yakınlaştır">
+            <Plus size={15} />
+          </button>
+          <button onClick={() => zoomBy(1 / 1.6)} className={zoomBtn} aria-label="Uzaklaştır">
+            <Minus size={15} />
+          </button>
+          {zoomed && (
+            <button onClick={resetZoom} className={zoomBtn} aria-label="Haritayı sıfırla">
+              <RotateCcw size={14} />
+            </button>
+          )}
+        </div>
+      </div>
+      <p className="text-[11px] text-[#6B7299] mt-2 text-center">
+        Yakınlaştırmak için + düğmesini, mobilde iki parmağı, bilgisayarda Ctrl + tekerleği kullan.
+      </p>
+    </div>
   );
 }
 
@@ -392,6 +557,11 @@ export default function TurkiyeGeziyorum() {
   const coverInputRef = useRef(null);
   const mapSvgRef = useRef(null);
   const storyCardRef = useRef(null);
+  // Seçilen ama henüz yüklenmemiş fotoğraflar (önizleme linki → dosya); "Kaydet"e basınca yüklenir
+  const pendingBlobs = useRef(new Map());
+  const [lightbox, setLightbox] = useState(null); // { photos, index }
+  const [migration, setMigration] = useState(null); // { done, total }
+  const [migrationError, setMigrationError] = useState("");
 
   useEffect(() => {
     (async () => {
@@ -419,21 +589,16 @@ export default function TurkiyeGeziyorum() {
     if (!file) return;
     setCoverUploading(true);
     setCoverError("");
+    let uploadedUrl = null;
     try {
-      const photoData = await compressImage(file, 2000, 0.82);
-      const { data: existing, error: readError } = await supabase.from("provinces").select("id").eq("code", "cover").maybeSingle();
-      if (readError) throw readError;
-      let error;
-      if (existing) {
-        let updated;
-        ({ data: updated, error } = await supabase.from("provinces").update({ data: { photo: photoData } }).eq("code", "cover").select("id"));
-        if (!error && !updated?.length) error = new Error("Güncelleme yetkisi yok (oturum kapanmış olabilir)");
-      } else {
-        ({ error } = await supabase.from("provinces").insert({ code: "cover", data: { photo: photoData } }));
-      }
-      if (error) throw error;
-      setCoverPhoto(photoData);
+      const blob = await compressImageToBlob(file, 2000, 0.82);
+      uploadedUrl = await uploadPhoto(blob, "cover");
+      await saveRow("cover", { photo: uploadedUrl });
+      const oldCover = coverPhoto;
+      setCoverPhoto(uploadedUrl);
+      deleteStoredPhotos([oldCover]);
     } catch (err) {
+      if (uploadedUrl) deleteStoredPhotos([uploadedUrl]);
       console.error("Kapak fotoğrafı kaydedilemedi:", err);
       setCoverError("Kapak fotoğrafı kaydedilemedi. Bağlantını kontrol edip tekrar dene.");
     }
@@ -447,6 +612,7 @@ export default function TurkiyeGeziyorum() {
       const { data: updated, error } = await supabase.from("provinces").update({ data: { photo: null } }).eq("code", "cover").select("id");
       if (error) throw error;
       if (!updated?.length) throw new Error("Güncelleme yetkisi yok (oturum kapanmış olabilir)");
+      deleteStoredPhotos([coverPhoto]);
       setCoverPhoto(null);
     } catch (err) {
       console.error("Kapak fotoğrafı silinemedi:", err);
@@ -607,8 +773,10 @@ export default function TurkiyeGeziyorum() {
     e.target.value = "";
     for (const file of files) {
       try {
-        const photo = await compressImage(file);
-        setDraft((d) => ({ ...d, photos: [...(d.photos || []), photo] }));
+        const blob = await compressImageToBlob(file);
+        const previewUrl = URL.createObjectURL(blob);
+        pendingBlobs.current.set(previewUrl, blob);
+        setDraft((d) => ({ ...d, photos: [...(d.photos || []), previewUrl] }));
       } catch (err) {
         console.error("Fotoğraf okunamadı:", err);
         setSaveError(`"${file.name}" okunamadı, başka bir fotoğraf dene.`);
@@ -617,10 +785,23 @@ export default function TurkiyeGeziyorum() {
   }
 
   function removePhoto(index) {
-    setDraft((d) => ({ ...d, photos: d.photos.filter((_, i) => i !== index) }));
+    setDraft((d) => {
+      const url = d.photos[index];
+      if (pendingBlobs.current.has(url)) {
+        URL.revokeObjectURL(url);
+        pendingBlobs.current.delete(url);
+      }
+      return { ...d, photos: d.photos.filter((_, i) => i !== index) };
+    });
+  }
+
+  function clearPending() {
+    pendingBlobs.current.forEach((_, url) => URL.revokeObjectURL(url));
+    pendingBlobs.current.clear();
   }
 
   function closeModal() {
+    clearPending();
     setSelected(null);
     setLoginError(false);
     setSaveError("");
@@ -629,33 +810,124 @@ export default function TurkiyeGeziyorum() {
   async function saveDraft() {
     setSaving(true);
     setSaveError("");
+    const uploaded = [];
     try {
-      const { data: existing, error: readError } = await supabase
-        .from("provinces")
-        .select("id")
-        .eq("code", selected.code)
-        .maybeSingle();
-      if (readError) throw readError;
-
-      let error;
-      if (existing) {
-        let updated;
-        ({ data: updated, error } = await supabase.from("provinces").update({ data: draft }).eq("code", selected.code).select("id"));
-        if (!error && !updated?.length) error = new Error("Güncelleme yetkisi yok (oturum kapanmış olabilir)");
-      } else {
-        ({ error } = await supabase.from("provinces").insert({ code: selected.code, data: draft }));
+      // Yeni seçilen fotoğrafları depoya yükle, yerlerine kalıcı linklerini koy
+      const photos = [];
+      for (const p of draft.photos || []) {
+        const blob = pendingBlobs.current.get(p);
+        if (blob) {
+          const url = await uploadPhoto(blob, selected.code);
+          uploaded.push(url);
+          photos.push(url);
+        } else {
+          photos.push(p);
+        }
       }
-      if (error) throw error;
-      setData((prev) => ({ ...prev, [selected.code]: draft }));
+      const toSave = { ...draft, photos };
+      await saveRow(selected.code, toSave);
+
+      // Pencerede silinen fotoğrafları depodan da kaldır
+      const removed = (data[selected.code]?.photos || []).filter((u) => !photos.includes(u));
+      deleteStoredPhotos(removed);
+
+      setData((prev) => ({ ...prev, [selected.code]: toSave }));
       setSaving(false);
       closeModal();
     } catch (e) {
       // Kayıt başarısızsa pencere açık kalsın, girilenler kaybolmasın
       console.error("Kayıt hatası:", e);
+      deleteStoredPhotos(uploaded);
       setSaveError("Kaydedilemedi. Bağlantını kontrol edip tekrar dene; girdiklerin silinmedi.");
       setSaving(false);
     }
   }
+
+  // ---------- Eski fotoğrafları depoya taşıma (bir kerelik) ----------
+  const legacyPhotoCount = useMemo(() => {
+    let n = isLegacyPhoto(coverPhoto) ? 1 : 0;
+    Object.values(data).forEach((entry) => {
+      (entry?.photos || []).forEach((p) => {
+        if (isLegacyPhoto(p)) n += 1;
+      });
+    });
+    return n;
+  }, [data, coverPhoto]);
+
+  async function migrateLegacyPhotos() {
+    if (migration) return;
+    setMigrationError("");
+    const total = legacyPhotoCount;
+    let done = 0;
+    setMigration({ done, total });
+    try {
+      if (isLegacyPhoto(coverPhoto)) {
+        const url = await uploadPhoto(await dataUrlToBlob(coverPhoto), "cover");
+        await saveRow("cover", { photo: url });
+        setCoverPhoto(url);
+        done += 1;
+        setMigration({ done, total });
+      }
+      for (const [code, entry] of Object.entries(data)) {
+        if (!(entry?.photos || []).some(isLegacyPhoto)) continue;
+        const photos = [];
+        for (const p of entry.photos) {
+          if (isLegacyPhoto(p)) {
+            photos.push(await uploadPhoto(await dataUrlToBlob(p), code));
+            done += 1;
+            setMigration({ done, total });
+          } else {
+            photos.push(p);
+          }
+        }
+        const updated = { ...entry, photos };
+        await saveRow(code, updated);
+        setData((prev) => ({ ...prev, [code]: updated }));
+      }
+    } catch (e) {
+      console.error("Taşıma hatası:", e);
+      setMigrationError(
+        "Taşıma yarıda kaldı. Supabase'de fotograf-deposu.sql dosyasını çalıştırdığından emin ol ve tekrar dene; taşınanlar kaybolmaz, kaldığı yerden devam eder."
+      );
+    }
+    setMigration(null);
+  }
+
+  // ---------- Esc ile kapatma, açık pencerede sayfa kaymasını durdurma ----------
+  const keyHandlerRef = useRef(null);
+  keyHandlerRef.current = (e) => {
+    if (lightbox) {
+      if (e.key === "Escape") setLightbox(null);
+      if (e.key === "ArrowRight") stepLightbox(1);
+      if (e.key === "ArrowLeft") stepLightbox(-1);
+      return;
+    }
+    if (e.key !== "Escape") return;
+    if (showLogin) setShowLogin(false);
+    else if (selected && !saving) closeModal();
+  };
+  const anyOverlayOpen = !!(selected || showLogin || lightbox);
+  useEffect(() => {
+    if (!anyOverlayOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKey = (e) => keyHandlerRef.current?.(e);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [anyOverlayOpen]);
+
+  function openLightbox(photos, index) {
+    setLightbox({ photos, index });
+  }
+
+  function stepLightbox(dir) {
+    setLightbox((lb) => (lb ? { ...lb, index: (lb.index + dir + lb.photos.length) % lb.photos.length } : lb));
+  }
+
+  const touchStartX = useRef(null);
 
   async function tryLogin() {
     if (loggingIn) return;
@@ -846,6 +1118,27 @@ export default function TurkiyeGeziyorum() {
         </div>
       </div>
 
+      {/* Eski fotoğrafları taşıma bandı (sadece yönetici görür, taşıma bitince kaybolur) */}
+      {isAdmin && !loading && (legacyPhotoCount > 0 || migrationError) && (
+        <div className="max-w-3xl mx-auto px-5 pt-5">
+          <div className="rounded-xl border border-[#D9A544]/40 bg-[#D9A544]/10 p-4 text-sm">
+            <p className="text-[#E8C275] font-medium">Fotoğrafları yeni depoya taşı</p>
+            <p className="text-[#C9CEE3] text-xs mt-1 leading-relaxed">
+              {legacyPhotoCount} fotoğraf hâlâ eski yöntemle saklanıyor ve sitenin yavaş açılmasına sebep oluyor. Bir kez taşıman yeterli.
+            </p>
+            {migrationError && <p className="text-xs text-red-300 mt-2">{migrationError}</p>}
+            <button
+              onClick={migrateLegacyPhotos}
+              disabled={!!migration || legacyPhotoCount === 0}
+              className="mt-3 flex items-center gap-1.5 text-xs px-3.5 py-2 rounded-full bg-[#D9A544] text-[#10152A] font-medium disabled:opacity-60"
+            >
+              <UploadCloud size={14} />
+              {migration ? `Taşınıyor... ${migration.done}/${migration.total}` : "Şimdi taşı"}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* View toggle */}
       <div className="max-w-3xl mx-auto px-5 pt-5">
         {viewMode === "grid" && (
@@ -899,7 +1192,7 @@ export default function TurkiyeGeziyorum() {
       {/* Map */}
       {viewMode === "map" && (
         <div className="max-w-3xl mx-auto px-5 py-5">
-          <TurkeyMap data={data} onSelectProvince={openProvince} />
+          <TurkeyMap data={data} onSelectProvince={openProvince} interactive />
         </div>
       )}
 
@@ -928,12 +1221,13 @@ export default function TurkiyeGeziyorum() {
                     }`}
                   >
                     {thumb && (
-                      <img src={thumb} alt={p.name} className="w-full h-20 object-cover" />
+                      <img src={thumb} alt={p.name} loading="lazy" className="w-full h-20 object-cover" />
                     )}
                     <div className="flex items-start justify-between p-3.5">
                       <div>
                         <div className="text-[10px] text-[#6B7299] tracking-widest">{p.code}</div>
                         <div className="text-sm font-medium mt-0.5 leading-tight">{p.name}</div>
+                        {v && entry?.date && <div className="text-[10px] text-[#8B93B0] mt-1">{formatTrDate(entry.date)}</div>}
                       </div>
                       {v ? (
                         <div
@@ -1059,24 +1353,26 @@ export default function TurkiyeGeziyorum() {
                 {draft.visited ? (
                   <>
                     <div className="inline-flex items-center gap-1.5 text-xs text-[#E8C275] border border-[#D9A544]/40 rounded-full px-3 py-1">
-                      <Check size={12} strokeWidth={3} /> Ziyaret edildi{draft.date ? ` · ${draft.date}` : ""}
+                      <Check size={12} strokeWidth={3} /> Ziyaret edildi{draft.date ? ` · ${formatTrDate(draft.date)}` : ""}
                     </div>
                     {draft.photos && draft.photos.length > 0 && (
                       <div className="grid grid-cols-3 gap-2">
                         {draft.photos.map((src, i) => (
-                          <img
-                            key={i}
-                            src={src}
-                            alt={`${selected.name} fotoğraf ${i + 1}`}
-                            className="w-full aspect-square object-cover rounded-lg border border-[#2A3358]"
-                          />
+                          <button key={i} onClick={() => openLightbox(draft.photos, i)} className="block" aria-label={`Fotoğraf ${i + 1}'i büyüt`}>
+                            <img
+                              src={src}
+                              alt={`${selected.name} fotoğraf ${i + 1}`}
+                              loading="lazy"
+                              className="w-full aspect-square object-cover rounded-lg border border-[#2A3358] hover:opacity-90 transition-opacity"
+                            />
+                          </button>
                         ))}
                       </div>
                     )}
                     {draft.note && <p className="text-sm text-[#C9CEE3] leading-relaxed whitespace-pre-wrap">{draft.note}</p>}
-                    {draft.video && (
+                    {safeUrl(draft.video) && (
                       <a
-                        href={draft.video}
+                        href={safeUrl(draft.video)}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-1.5 text-xs text-[#8AB4F8] underline"
@@ -1148,7 +1444,8 @@ export default function TurkiyeGeziyorum() {
                           <img
                             src={src}
                             alt={`Fotoğraf ${i + 1}`}
-                            className="w-full aspect-square object-cover rounded-lg border border-[#2A3358]"
+                            onClick={() => openLightbox(draft.photos, i)}
+                            className="w-full aspect-square object-cover rounded-lg border border-[#2A3358] cursor-zoom-in"
                           />
                           <button
                             onClick={() => removePhoto(i)}
@@ -1201,6 +1498,64 @@ export default function TurkiyeGeziyorum() {
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Fotoğraf büyütme (tam ekran) */}
+      {lightbox && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/90 flex items-center justify-center"
+          onClick={() => setLightbox(null)}
+          onTouchStart={(e) => {
+            touchStartX.current = e.touches[0].clientX;
+          }}
+          onTouchEnd={(e) => {
+            if (touchStartX.current == null) return;
+            const dx = e.changedTouches[0].clientX - touchStartX.current;
+            touchStartX.current = null;
+            if (Math.abs(dx) > 50 && lightbox.photos.length > 1) stepLightbox(dx < 0 ? 1 : -1);
+          }}
+        >
+          <img
+            src={lightbox.photos[lightbox.index]}
+            alt={`Fotoğraf ${lightbox.index + 1}`}
+            className="max-w-[94vw] max-h-[84vh] object-contain rounded-lg select-none"
+            onClick={(e) => e.stopPropagation()}
+          />
+          <button
+            onClick={() => setLightbox(null)}
+            className="absolute top-4 right-4 p-2 rounded-full bg-white/10 hover:bg-white/20 text-white"
+            aria-label="Kapat"
+          >
+            <X size={22} />
+          </button>
+          {lightbox.photos.length > 1 && (
+            <>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  stepLightbox(-1);
+                }}
+                className="absolute left-3 top-1/2 -translate-y-1/2 p-2 rounded-full bg-white/10 hover:bg-white/20 text-white"
+                aria-label="Önceki fotoğraf"
+              >
+                <ChevronLeft size={24} />
+              </button>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  stepLightbox(1);
+                }}
+                className="absolute right-3 top-1/2 -translate-y-1/2 p-2 rounded-full bg-white/10 hover:bg-white/20 text-white"
+                aria-label="Sonraki fotoğraf"
+              >
+                <ChevronRight size={24} />
+              </button>
+              <div className="absolute bottom-5 left-1/2 -translate-x-1/2 text-xs text-white/80 bg-black/40 rounded-full px-3 py-1">
+                {lightbox.index + 1} / {lightbox.photos.length}
+              </div>
+            </>
+          )}
         </div>
       )}
 
